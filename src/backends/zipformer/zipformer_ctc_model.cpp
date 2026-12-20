@@ -40,8 +40,14 @@ CtcModel::CtcModel(const Config& config)
     if (config.provider == "spacemit") {
         std::unordered_map<std::string, std::string> ep_options = {
                 {"SPACEMIT_EP_INTRA_THREAD_NUM", std::to_string(config.num_threads)}};
+        if (!config.ep_affinity.empty()) {
+            ep_options["SPACEMIT_EP_INTRA_THREAD_AFFINITY"] = config.ep_affinity;
+        }
         Ort::Status status =
                 Ort::SessionOptionsSpaceMITEnvInit(session_options_, ep_options);
+        if (!status.IsOK() && !config.ep_affinity.empty()) {
+            throw std::runtime_error(status.GetErrorMessage());
+        }
         if (status.IsOK()) {
             std::cout << "[Zipformer] SpaceMIT EP initialized (threads="
                         << config.num_threads << ")" << std::endl;

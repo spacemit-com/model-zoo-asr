@@ -64,6 +64,7 @@ public:
 
         int batch_size = 1;             ///< Batch size for inference
         int sample_rate = 16000;        ///< Expected audio sample rate
+        std::string ep_affinity;
         int num_threads = 2;            ///< Number of inference threads
 
         std::string language = "auto";  ///< Language code: zh, en, ja, ko, yue, auto

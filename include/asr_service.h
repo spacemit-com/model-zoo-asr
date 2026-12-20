@@ -47,6 +47,14 @@ struct AsrConfig {
     int timeout = 60;
     std::string task = "transcribe";  // "transcribe" or "translate" (Gemma4 ASR)
 
+    // Local inference worker count; server-backed models configure their server separately.
+    int num_threads = 2;
+
+    // Preferred K3 A100 IDs (0..7) for local SpaceMIT EP sessions.
+    // Empty keeps the provider defaults. A nonempty list sets the EP thread count.
+    std::vector<int> a100_cores;
+    bool SupportsA100Cores() const;
+
     static AsrConfig Preset(const std::string& name);
     static std::vector<std::string> AvailablePresets();
 };

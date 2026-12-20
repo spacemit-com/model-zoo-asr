@@ -89,7 +89,13 @@ bool SenseVoiceModel::initializeSession() {
             std::unordered_map<std::string, std::string> ep_options = {
                 {"SPACEMIT_EP_INTRA_THREAD_NUM", std::to_string(config_.num_threads)}
             };
+            if (!config_.ep_affinity.empty()) {
+                ep_options["SPACEMIT_EP_INTRA_THREAD_AFFINITY"] = config_.ep_affinity;
+            }
             Ort::Status status = Ort::SessionOptionsSpaceMITEnvInit(session_options, ep_options);
+            if (!status.IsOK() && !config_.ep_affinity.empty()) {
+                throw std::runtime_error(status.GetErrorMessage());
+            }
             if (status.IsOK()) {
                 std::cout << "[ASR] SpaceMIT EP initialized (threads=" << config_.num_threads << ")" << std::endl;
             } else {

@@ -36,6 +36,7 @@ struct ASRConfig {
 
     // 模型选项
     bool use_quantized = true;      // 使用量化模型
+    std::string ep_affinity;        // Per-session SpaceMIT EP CPU list
     int num_threads = 2;            // 推理线程数
 
     // -------------------------------------------------------------------------

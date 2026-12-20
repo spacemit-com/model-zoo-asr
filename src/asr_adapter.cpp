@@ -373,11 +373,43 @@ private:
 // AsrEngine Implementation
 // =============================================================================
 
+bool AsrConfig::SupportsA100Cores() const {
+#if defined(USE_SPACEMIT_EP) && defined(__riscv)
+    return engine.empty() || engine == "sensevoice" || engine == "zipformer";
+#else
+    return false;
+#endif
+}
+
+// The EP takes Linux CPU IDs separated by semicolons, in preference order.
+static std::string epAffinity(const AsrConfig& config) {
+    if (config.a100_cores.empty()) return {};
+    if (!config.SupportsA100Cores() ||
+        !(config.provider.empty() || config.provider == "auto" || config.provider == "spacemit")) {
+        throw std::invalid_argument("a100_cores requires a local SpaceMIT EP model");
+    }
+    std::string affinity;
+    bool used[8] = {};
+    for (int core : config.a100_cores) {
+        if (core < 0 || core >= 8 || used[core]) {
+            throw std::invalid_argument("a100_cores requires distinct K3 core IDs in 0..7");
+        }
+        used[core] = true;
+        if (!affinity.empty()) affinity += ';';
+        affinity += std::to_string(8 + core);
+    }
+    return affinity;
+}
+
 AsrEngine::AsrEngine(const std::string& engine, const std::string& model_dir)
     : AsrEngine(makeEngineConfig(engine, model_dir)) {}
 
 AsrEngine::AsrEngine(const AsrConfig& config)
     : impl_(std::make_unique<Impl>()) {
+
+    if (config.num_threads < 1) {
+        throw std::invalid_argument("num_threads must be positive");
+    }
 
     // 保存公开配置
     impl_->public_config = config;
@@ -441,7 +473,12 @@ AsrEngine::AsrEngine(const AsrConfig& config)
     internal_config.punctuation_enabled = config.punctuation;
     internal_config.enable_emotion = config.enable_emotion;
     internal_config.sample_rate = config.sample_rate;
-    if (!config.provider.empty()) {
+    internal_config.num_threads = config.num_threads;
+    internal_config.ep_affinity = epAffinity(config);
+    if (!config.a100_cores.empty()) {
+        internal_config.num_threads = static_cast<int>(config.a100_cores.size());
+        internal_config.extra_params["provider"] = "spacemit";
+    } else if (!config.provider.empty()) {
         internal_config.extra_params["provider"] = config.provider;
     }
 

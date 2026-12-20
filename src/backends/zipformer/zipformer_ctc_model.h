@@ -23,6 +23,7 @@ public:
         std::string model_path;
         std::string quantized_model_path;
         std::string provider = "cpu";
+        std::string ep_affinity;
         int32_t num_threads = 2;
     };
 

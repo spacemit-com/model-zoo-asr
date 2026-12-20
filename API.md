@@ -28,6 +28,10 @@ struct AsrConfig {
     bool punctuation = true;            // 自动标点
     int sample_rate = 16000;            // 采样率
 
+    int num_threads = 2;                // 本地推理线程数
+    std::vector<int> a100_cores;        // K3 逻辑编号 0 到 7，空列表保留默认调度
+    bool SupportsA100Cores() const;      // 当前构建和模型是否支持选核
+
     static AsrConfig Preset(const std::string& name);
     static std::vector<std::string> AvailablePresets();
 };

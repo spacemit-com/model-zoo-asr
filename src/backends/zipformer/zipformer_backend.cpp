@@ -76,6 +76,7 @@ ErrorInfo ZipformerBackend::initialize(const ASRConfig& config) {
         ::zipformer::CtcModel::Config model_config;
         model_config.model_path = expandPath(config_.model_path);
         model_config.num_threads = config_.num_threads;
+        model_config.ep_affinity = config_.ep_affinity;
 
         auto it_provider = config_.extra_params.find("provider");
         if (it_provider != config_.extra_params.end()) {

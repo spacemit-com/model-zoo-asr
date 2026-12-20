@@ -119,6 +119,7 @@ ErrorInfo SenseVoiceBackend::initializeASRModel() {
         model_config.batch_size = 1;
         model_config.sample_rate = config_.sample_rate;
         model_config.num_threads = config_.num_threads;
+        model_config.ep_affinity = config_.ep_affinity;
         model_config.language = languageToString(config_.language);
         model_config.use_itn = config_.itn_enabled;
         auto it = config_.extra_params.find("provider");

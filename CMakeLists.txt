@@ -276,6 +276,7 @@ if(USE_SPACEMIT_EP)
         PATHS /usr/local/lib /usr/lib
     )
     if(SPACEMIT_ORT_INCLUDE_DIR AND SPACEMIT_EP_LIB)
+        target_compile_definitions(asr PRIVATE USE_SPACEMIT_EP)
         target_compile_definitions(sensevoice PRIVATE USE_SPACEMIT_EP)
         target_include_directories(sensevoice PRIVATE ${SPACEMIT_ORT_INCLUDE_DIR})
         target_link_libraries(sensevoice PUBLIC ${SPACEMIT_EP_LIB})

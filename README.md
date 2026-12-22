@@ -66,20 +66,28 @@ Qwen3-ASR 通过 HTTP 调用 llama-server。已有服务时直接配置 `endpoin
 
 **K3 本地启动（可选）**
 
-SDK 安装目录的 `bin/spacemit-asr-qwen3` 和 ASR wheel 的同名命令支持旧版 SMT 组合（ONNX 编码器 + GGUF 解码器）。先用 `llama-server --help` 确认同时有 `--media-backend` 和 `--smt-config-dir`。已验证 `llama.cpp-tools-spacemit 0.2.5`，带日期后缀的构建可能不含 SMT。双 GGUF 服务请直接使用已有的 HTTP 接口。
+SDK 的 `bin/spacemit-asr-qwen3` 和 ASR wheel 的同名命令支持两种 0.6B 模型。按本机 `llama.cpp-tools-spacemit` 的能力选择。已有配置默认使用 SMT，启动器不会自动更换权重。
+
+| 参数 | 音频编码器 / 文本解码器 | 已验证的 llama 构建 | 缓存目录名 |
+|---|---|---|---|
+| `--backend smt` | ONNX / GGUF Q4，约 580 MiB | `0.2.5` | `qwen3-asr-0.6B-dynq-q40` |
+| `--backend gguf` | GGUF Q8 / GGUF Q4 IMAT，约 680 MiB | `0.2.5+20261202`、`0.2.6+20261215` | `qwen3-asr-0.6B-gguf-q80-q40-mixed` |
 
 ```bash
-# 同一用户执行。首次准备下载并校验约 580 MiB 的 0.6B 模型，不启动服务。
-spacemit-asr-qwen3 --a100-cores 4,5 --prepare
-spacemit-asr-qwen3 --a100-cores 4,5 --check
-spacemit-asr-qwen3 --a100-cores 4,5
+# 同一用户执行。第一步检查服务端程序，不需要权重。
+spacemit-asr-qwen3 --backend gguf --a100-cores 4,5 --check-runtime
+spacemit-asr-qwen3 --backend gguf --a100-cores 4,5 --prepare
+spacemit-asr-qwen3 --backend gguf --a100-cores 4,5 --check
+spacemit-asr-qwen3 --backend gguf --a100-cores 4,5
 ```
 
-最后一条在前台监听 `http://127.0.0.1:8063/v1/chat/completions`，模型别名 `qwen3-asr`。只在可信本机使用。可用 `--port` 换端口，或用 `--model-dir` 指定已解压的 SMT 目录。只有 `--prepare` 会在默认缓存不存在时下载。离线时可提前解压到 `~/.cache/models/asr/qwen3-asr-0.6B-dynq-q40/`。
+原版 `0.2.5` 虽有 `--mmproj` 选项，但无法加载这对 GGUF 权重。启动器会在下载前拦截这个已知构建。请将上面各行的 `gguf` 换成 `smt`。其他构建通过预检后仍需实际识别一次。
+
+最后一条在前台监听 `http://127.0.0.1:8063/v1/chat/completions`，模型别名 `qwen3-asr`。只在可信本机使用。可用 `--port` 换端口。只有 `--prepare` 会在默认目录缺失时下载并校验 SHA-256。离线时将对应模型包解压到 `~/.cache/models/asr/`，或用 `--model-dir` 指定解压后的目录。双 GGUF 预设需要表中指定的一对权重。
 
 启动器确认端口由自己的子进程监听且健康检查通过后才报告就绪。Linux 上需允许读取子进程的 `/proc/<pid>/net/tcp` 和 `/proc/<pid>/fd`，其他 Unix 系统需安装 `lsof`。
 
-也可用 `--config asr.json` 代替 `--a100-cores 4,5`，文件内容为 `{"model":"qwen3-asr","a100_cores":[4,5],"threads":2}`。编号 0 到 7 对应 Linux CPU 8 到 15。`threads` 可省略，填写时须与选核数量一致。启动器给编码器和解码器设置相同的首选核心，在临时目录生成配置，保留原模型文件。客户端不传绑核参数。
+也可用 `--config asr.json` 代替 `--backend gguf --a100-cores 4,5`，文件内容为 `{"model":"qwen3-asr","backend":"gguf","a100_cores":[4,5],"threads":2}`。编号 0 到 7 对应 Linux CPU 8 到 15。`threads` 可省略，填写时须与选核数量一致。编码器和解码器使用相同的首选核心，客户端不传绑核参数。
 
 **手动部署 SMT 服务**
 

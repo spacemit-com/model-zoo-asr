@@ -62,14 +62,36 @@ tar -xzf sensevoice.tar.gz
 
 #### 2.2.2 Qwen3-ASR 模型（llama-server）
 
-Qwen3-ASR 通过 llama-server 提供服务，需要安装 llama.cpp 工具包并下载模型。
+Qwen3-ASR 通过 HTTP 调用 llama-server。已有服务时直接配置 `endpoint`，由服务端决定模型和用核。
+
+**K3 本地启动（可选）**
+
+SDK 安装目录的 `bin/spacemit-asr-qwen3` 和 ASR wheel 的同名命令支持旧版 SMT 组合（ONNX 编码器 + GGUF 解码器）。先用 `llama-server --help` 确认同时有 `--media-backend` 和 `--smt-config-dir`。已验证 `llama.cpp-tools-spacemit 0.2.5`，带日期后缀的构建可能不含 SMT。双 GGUF 服务请直接使用已有的 HTTP 接口。
+
+```bash
+# 同一用户执行。首次准备下载并校验约 580 MiB 的 0.6B 模型，不启动服务。
+spacemit-asr-qwen3 --a100-cores 4,5 --prepare
+spacemit-asr-qwen3 --a100-cores 4,5 --check
+spacemit-asr-qwen3 --a100-cores 4,5
+```
+
+最后一条在前台监听 `http://127.0.0.1:8063/v1/chat/completions`，模型别名 `qwen3-asr`。只在可信本机使用。可用 `--port` 换端口，或用 `--model-dir` 指定已解压的 SMT 目录。只有 `--prepare` 会在默认缓存不存在时下载。离线时可提前解压到 `~/.cache/models/asr/qwen3-asr-0.6B-dynq-q40/`。
+
+启动器确认端口由自己的子进程监听且健康检查通过后才报告就绪。Linux 上需允许读取子进程的 `/proc/<pid>/net/tcp` 和 `/proc/<pid>/fd`，其他 Unix 系统需安装 `lsof`。
+
+也可用 `--config asr.json` 代替 `--a100-cores 4,5`，文件内容为 `{"model":"qwen3-asr","a100_cores":[4,5],"threads":2}`。编号 0 到 7 对应 Linux CPU 8 到 15。`threads` 可省略，填写时须与选核数量一致。启动器给编码器和解码器设置相同的首选核心，在临时目录生成配置，保留原模型文件。客户端不传绑核参数。
+
+**手动部署 SMT 服务**
 
 注意：Qwen3-ASR 模型默认上下文较大，未限制上下文时在 8G 内存板卡上启动 llama-server 可能因内存不足失败或被系统 kill。下面示例通过 `-c 4096` 降低 KV cache 内存占用；如仍内存不足，建议配置 swap 或使用更大内存配置。
 
-**1. 安装 llama-server：**
+**1. 检查 llama-server**
+
+本节使用 SMT。若系统未安装 llama-server，请从发行版提供的 `llama.cpp-tools-spacemit` 中选择支持 SMT 的构建。已有其他业务在用系统版本时，可用独立的兼容程序和配套运行库，或直接连接外部服务。
 
 ```bash
-sudo apt install llama.cpp-tools-spacemit
+apt-cache policy llama.cpp-tools-spacemit
+llama-server --help | grep -E 'media-backend|smt-config-dir'
 ```
 
 **2. 下载模型：**

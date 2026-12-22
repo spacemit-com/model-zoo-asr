@@ -219,6 +219,7 @@ install(TARGETS asr sensevoice zipformer
 )
 install(FILES $<TARGET_FILE:asr> DESTINATION lib RENAME libstt.a)
 install(FILES include/asr_service.h DESTINATION include)
+install(PROGRAMS python/spacemit_asr/qwen3_server.py DESTINATION bin RENAME spacemit-asr-qwen3)
 
 if(TARGET kaldi-native-fbank-core)
     install(TARGETS kaldi-native-fbank-core

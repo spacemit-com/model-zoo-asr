@@ -1,6 +1,6 @@
 [build-system]
 requires = [
-    "setuptools>=45",
+    "setuptools>=61.0.0",
     "wheel",
     "cmake>=3.18",
 ]
@@ -34,6 +34,9 @@ classifiers = [
 dependencies = [
     "numpy>=1.19.0",
 ]
+
+[project.scripts]
+spacemit-asr-qwen3 = "spacemit_asr.qwen3_server:main"
 
 [project.optional-dependencies]
 dev = [

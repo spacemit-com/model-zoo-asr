@@ -1,6 +1,15 @@
 module: components/model_zoo/asr
 
 tests:
+  - name: asr-qwen3-server-contract
+    description: Checks SMT encoder and GGML decoder placement, verified downloads and lifecycle errors offline.
+    category: functional
+    scopes: [pr]
+    timeout_s: 30
+    workdir: sdk
+    command: |
+      python3 -B components/model_zoo/asr/tests/test_qwen3_server.py
+
   - name: asr-qwen3-text-contract
     description: Verifies Qwen3-ASR prompt echoes and control tokens are removed from transcripts.
     category: functional

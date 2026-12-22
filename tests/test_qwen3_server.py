@@ -1,0 +1,137 @@
+# SPDX-License-Identifier: Apache-2.0
+"""SMT launch contract. No native module, hardware, service or network download required."""
+import hashlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+from unittest import mock
+
+
+SCRIPT = Path(__file__).resolve().parents[1] / "python/spacemit_asr/qwen3_server.py"
+SPEC = importlib.util.spec_from_file_location("qwen3_server", SCRIPT)
+server = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(server)
+
+
+class LauncherTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.model = self.root / "bundle"
+        self.model.mkdir()
+        self.config = {
+            "architectures": ["Qwen3ASRForConditionalGeneration"],
+            "audio_model": {"frontend_model_path": "front.onnx", "backend_model_path": "back.onnx",
+                            "ep_config": {"other": "keep", "SPACEMIT_EP_INTRA_THREAD_NUM": "8"}},
+            "text_model": {"model_path": "text.gguf"},
+        }
+        (self.model / "config.json").write_text(json.dumps(self.config))
+        for name in ("front.onnx", "back.onnx", "text.gguf"):
+            (self.model / name).write_bytes(b"dummy")
+        self.profile = {"model": "qwen3-asr", "a100_cores": [4, 5], "threads": 2}
+
+    def test_validate_profile_and_order(self):
+        self.assertEqual(server.core_ids(self.profile), ["12", "13"])
+        self.assertEqual(server.core_ids(dict(self.profile, a100_cores=[7, 0])), ["15", "8"])
+        for cores in ([0, 0], [], [3, 8], [-1, 2], [True, 3], [0.0, 1], "4,5", [0]):
+            with self.subTest(cores=cores), self.assertRaises(ValueError):
+                server.core_ids(dict(self.profile, a100_cores=cores))
+        for kwargs in ({"threads": 2.0}, {"model": "sensevoice"}, {"endpoint": "http://outside"}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                server.core_ids(dict(self.profile, **kwargs))
+
+    def test_encoder_and_decoder_get_same_cores_without_changing_cache(self):
+        ids = server.core_ids(self.profile)
+        cfg = server.model_config(self.model, ids)
+        args = server.command("llama-server", cfg, self.root, ids, 8070)
+        generated = json.loads((self.root / "config.json").read_text())
+        ep = generated["audio_model"]["ep_config"]
+        self.assertEqual(ep, {"other": "keep", "SPACEMIT_EP_INTRA_THREAD_NUM": "2",
+                              "SPACEMIT_EP_INTRA_THREAD_AFFINITY": "12;13", "SPACEMIT_EP_INTER_THREAD_NUM": "1"})
+        self.assertEqual(json.loads((self.model / "config.json").read_text()), self.config)
+        for flag, value in {"-m": str((self.model / "text.gguf").resolve()), "--media-backend": "smt",
+                            "--smt-config-dir": str(self.root), "-t": "2", "-tb": "2",
+                            "--host": "127.0.0.1", "--port": "8070", "--alias": "qwen3-asr"}.items():
+            self.assertEqual(args[args.index(flag) + 1], value)
+        with mock.patch.dict(os.environ, SPACEMIT_EP_INTRA_THREAD_AFFINITY="8;9", NOTIFY_SOCKET="external"):
+            env = server.server_env(ids)
+            self.assertNotIn("SPACEMIT_EP_INTRA_THREAD_AFFINITY", env)
+            self.assertNotIn("NOTIFY_SOCKET", env)
+            self.assertEqual(os.environ["SPACEMIT_EP_INTRA_THREAD_AFFINITY"], "8;9")
+            self.assertEqual(env["SPACEMIT_PERFER_CORE_ID"], "12,13")
+            self.assertEqual(env["GGML_SPACEMIT_WORKERS"], "2")
+
+    def test_model_cannot_reference_a_missing_file_or_escape_bundle(self):
+        path = self.model / "front.onnx"
+        path.unlink()
+        with self.assertRaisesRegex(ValueError, "frontend_model_path"):
+            server.model_config(self.model, ["12"])
+        outside = self.root / "outside.onnx"
+        outside.write_bytes(b"dummy")
+        path.symlink_to(outside)
+        with self.assertRaisesRegex(ValueError, "frontend_model_path"):
+            server.model_config(self.model, ["12"])
+
+    def test_prepare_publishes_only_a_verified_model_and_reuses_it_offline(self):
+        data = io.BytesIO()
+        with tarfile.open(fileobj=data, mode="w:gz") as bundle:
+            bundle.add(self.model, arcname=server.BUNDLE)
+        archive = data.getvalue()
+        target = self.root / ".cache/models/asr" / server.BUNDLE
+        with mock.patch.object(server, "ARCHIVE_BYTES", len(archive)), \
+                mock.patch.object(server, "SHA256", hashlib.sha256(archive).hexdigest()), \
+                mock.patch.object(server, "urlopen", side_effect=[io.BytesIO(b"bad"), io.BytesIO(archive)]) as fetch, \
+                mock.patch.object(server.shutil, "which", return_value="/bin/llama-server"), \
+                mock.patch.object(server.subprocess, "run") as check, mock.patch.object(server, "serve") as serve, \
+                mock.patch.object(Path, "home", return_value=self.root), \
+                mock.patch.object(sys, "argv", ["asr", "--a100-cores", "4,5", "--prepare"]):
+            check.return_value.stdout = "--mmproj"
+            with self.assertRaisesRegex(SystemExit, "lacks the SMT"):
+                server.main()
+            fetch.assert_not_called()
+            check.return_value.stdout = "--media-backend --smt-config-dir"
+            with self.assertRaisesRegex(SystemExit, "SHA256"):
+                server.main()
+            self.assertFalse(target.exists())
+            server.main()
+            self.assertTrue((target / "text.gguf").is_file())
+            server.main()
+            self.assertEqual(fetch.call_count, 2)
+            serve.assert_not_called()
+
+    def test_port_conflict_does_not_launch_or_adopt_existing_server(self):
+        with socket.socket() as existing, mock.patch.object(server.subprocess, "Popen") as launch:
+            existing.bind((server.HOST, 0))
+            existing.listen()
+            with self.assertRaises(OSError):
+                server.serve([], {}, existing.getsockname()[1])
+            launch.assert_not_called()
+
+    def test_early_exit_and_timeout_are_not_ready(self):
+        with self.assertRaisesRegex(RuntimeError, "exited"):
+            server.wait_ready(mock.Mock(**{"poll.return_value": 1, "returncode": 1}), 8063)
+        with self.assertRaises(TimeoutError):
+            server.wait_ready(mock.Mock(**{"poll.return_value": None}), 8063, timeout=0)
+
+    def test_check_does_not_fetch_or_start(self):
+        args = ["asr", "--a100-cores", "4,5", "--model-dir", str(self.model), "--check"]
+        help_text = mock.Mock(stdout="--media-backend --smt-config-dir")
+        with mock.patch.object(server, "urlopen") as fetch, mock.patch.object(server, "serve") as serve, \
+                mock.patch.object(server.shutil, "which", return_value="/bin/llama-server"), \
+                mock.patch.object(subprocess, "run", return_value=help_text), mock.patch.object(sys, "argv", args):
+            server.main()
+            fetch.assert_not_called()
+            serve.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

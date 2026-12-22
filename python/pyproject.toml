@@ -35,6 +35,9 @@ dependencies = [
     "numpy>=1.19.0",
 ]
 
+[project.scripts]
+spacemit-asr-qwen3 = "spacemit_asr.qwen3_server:main"
+
 [project.optional-dependencies]
 dev = [
     "pytest>=6.0",

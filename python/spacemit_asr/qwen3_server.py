@@ -1,0 +1,215 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: Apache-2.0
+"""Run a loopback Qwen3-ASR server with the SMT ONNX encoder and GGUF decoder."""
+import argparse
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from urllib.request import urlopen
+
+
+BUNDLE = "qwen3-asr-0.6B-dynq-q40"
+URL = f"https://archive.spacemit.com/spacemit-ai/model_zoo/asr/{BUNDLE}.tar.gz"
+SHA256 = "70b4431e8985f4d9f7f543ace851eff381e0d130cdf09c3097858b38a2028fba"
+ARCHIVE_BYTES = 608254983
+HOST = "127.0.0.1"
+
+
+def core_ids(profile):
+    if not isinstance(profile, dict) or profile.get("model") != "qwen3-asr":
+        raise ValueError("Expected model=qwen3-asr")
+    unknown = profile.keys() - {"model", "a100_cores", "threads"}
+    if unknown:
+        raise ValueError(f"Unknown server settings: {sorted(unknown)}")
+    cores = profile.get("a100_cores")
+    if (not isinstance(cores, list) or not cores
+            or any(type(c) is not int or not 0 <= c < 8 for c in cores)
+            or len(set(cores)) != len(cores)):
+        raise ValueError("a100_cores must contain distinct K3 A100 IDs in 0..7")
+    threads = profile.get("threads", len(cores))
+    if type(threads) is not int or threads != len(cores):
+        raise ValueError("threads must match the number of a100_cores")
+    return [str(8 + c) for c in cores]
+
+
+def server_env(ids):
+    env = os.environ.copy()
+    # Old EP versions append the environment affinity to the session option.
+    for key in ("SPACEMIT_EP_INTRA_THREAD_AFFINITY", "SPACEMIT_EP_INTRA_THREAD_NUM",
+                "SPACEMIT_EP_INTER_THREAD_NUM", "NOTIFY_SOCKET"):
+        env.pop(key, None)
+    env.update(SPACEMIT_PERFER_CORE_ID=",".join(ids), GGML_SPACEMIT_WORKERS=str(len(ids)),
+               GGML_SPACEMIT_BACKEND="1", OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1")
+    return env
+
+
+def model_config(directory, ids):
+    """Build a private overlay, never rewrite a shared model cache."""
+    config = json.loads((directory / "config.json").read_text(encoding="utf-8"))
+    if not isinstance(config, dict) or "Qwen3ASRForConditionalGeneration" not in config.get("architectures", []):
+        raise ValueError("Expected a Qwen3-ASR SMT config.json")
+    audio = config["audio_model"]
+    text = config["text_model"]
+    if not isinstance(audio, dict) or not isinstance(text, dict) or not isinstance(audio.get("ep_config", {}), dict):
+        raise ValueError("Invalid audio_model, text_model or ep_config")
+    directory = directory.resolve()
+    for section, key, suffix in ((audio, "frontend_model_path", ".onnx"),
+                                 (audio, "backend_model_path", ".onnx"), (text, "model_path", ".gguf")):
+        path = (directory / section[key]).resolve()
+        if (directory not in path.parents or path.suffix != suffix
+                or not path.is_file() or not path.stat().st_size):
+            raise ValueError(f"Missing or invalid {key}: {path}")
+        section[key] = str(path)
+    audio.setdefault("ep_config", {}).update(
+        SPACEMIT_EP_INTER_THREAD_NUM="1", SPACEMIT_EP_INTRA_THREAD_NUM=str(len(ids)),
+        SPACEMIT_EP_INTRA_THREAD_AFFINITY=";".join(ids))
+    return config
+
+
+def download(directory, ids):
+    """Stage the pinned default bundle next to the cache and publish only after validation."""
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=directory.parent) as tmp:
+        archive = Path(tmp) / "model.tar.gz"
+        digest = hashlib.sha256()
+        size = 0
+        with urlopen(URL, timeout=60) as response, archive.open("xb") as output:
+            for block in iter(lambda: response.read(1024 * 1024), b""):
+                size += len(block)
+                if size > ARCHIVE_BYTES:
+                    raise ValueError("Oversized Qwen3-ASR archive")
+                digest.update(block)
+                output.write(block)
+        if size != ARCHIVE_BYTES or digest.hexdigest() != SHA256:
+            raise ValueError("Qwen3-ASR archive size or SHA256 mismatch")
+        staged = Path(tmp) / BUNDLE
+        staged.mkdir()
+        with tarfile.open(archive, "r:gz") as bundle:
+            for entry in bundle:
+                if entry.isdir():
+                    continue
+                path = Path(entry.name)
+                if not entry.isfile() or path.parent != Path(BUNDLE) or path.name in (".", ".."):
+                    raise ValueError(f"Invalid Qwen3-ASR archive member: {entry.name}")
+                with bundle.extractfile(entry) as src, (staged / path.name).open("xb") as dst:
+                    shutil.copyfileobj(src, dst, length=1024 * 1024)
+        model_config(staged, ids)
+        staged.rename(directory)
+
+
+def command(server, config, runtime, ids, port):
+    (runtime / "config.json").write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
+    threads = str(len(ids))
+    return [server, "-m", config["text_model"]["model_path"], "--media-backend", "smt",
+            "--smt-config-dir", str(runtime), "--device", "SPACEMIT0", "-ngl", "99",
+            "-t", threads, "-tb", threads, "-c", "4096", "--parallel", "1", "--threads-http", "2",
+            "--warmup", "--jinja", "--no-cache-prompt", "--flash-attn", "on", "--no-webui",
+            "--host", HOST, "--port", str(port), "--alias", "qwen3-asr"]
+
+
+def wait_ready(child, port, timeout=75):
+    deadline = time.monotonic() + timeout
+    while child.poll() is None:
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Qwen3-ASR did not become ready")
+        conn = http.client.HTTPConnection(HOST, port, timeout=1)
+        try:
+            conn.request("GET", "/health")
+            response = conn.getresponse()
+            payload = json.loads(response.read(4096)) if response.status == 200 else None
+            if isinstance(payload, dict) and payload.get("status") == "ok":
+                if child.poll() is None:
+                    return
+        except (OSError, http.client.HTTPException, ValueError):
+            pass
+        finally:
+            conn.close()
+        time.sleep(0.2)
+    raise RuntimeError(f"llama-server exited during startup ({child.returncode})")
+
+
+def serve(args, env, port):
+    def stop(signum, frame):
+        raise SystemExit(0)
+
+    # Do not accept another application's successful health probe as our own.
+    with socket.socket() as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        probe.bind((HOST, port))
+    child = subprocess.Popen(args, env=env)
+    try:
+        signal.signal(signal.SIGTERM, stop)
+        signal.signal(signal.SIGINT, stop)
+        wait_ready(child, port)
+        address = os.environ.get("NOTIFY_SOCKET")
+        if address:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
+                notify.sendto(b"READY=1", "\0" + address[1:] if address.startswith("@") else address)
+        print(f"Qwen3-ASR ready at http://{HOST}:{port}/v1/chat/completions", flush=True)
+        raise RuntimeError(f"llama-server exited unexpectedly ({child.wait()})")
+    finally:
+        if child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    placement = parser.add_mutually_exclusive_group(required=True)
+    placement.add_argument("--config", type=Path, help="JSON with model=qwen3-asr and a100_cores")
+    placement.add_argument("--a100-cores", help="Comma-separated logical A100 IDs, e.g. 4,5")
+    parser.add_argument("--model-dir", type=Path, help="Existing SMT bundle. Default: ~/.cache/models/asr/" + BUNDLE)
+    parser.add_argument("--port", type=int, default=8063)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--prepare", action="store_true", help="Fetch the default model if missing, check and exit")
+    mode.add_argument("--check", action="store_true", help="Check the server and local files without downloading")
+    opts = parser.parse_args()
+    try:
+        if not 1 <= opts.port <= 65535:
+            raise ValueError("Invalid port")
+        if opts.config:
+            profile = json.loads(opts.config.read_text(encoding="utf-8"))
+        else:
+            profile = {"model": "qwen3-asr", "a100_cores": [int(s) for s in opts.a100_cores.split(",")]}
+        ids = core_ids(profile)
+        env = server_env(ids)
+        server = shutil.which("llama-server")
+        if not server:
+            raise ValueError("Install llama.cpp-tools-spacemit with SMT support")
+        help_text = subprocess.run([server, "--help"], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   timeout=15, check=True, text=True).stdout
+        if not all(flag in help_text for flag in ("--media-backend", "--smt-config-dir")):
+            raise ValueError("This llama-server lacks the SMT audio backend. "
+                             "Select a compatible binary or use an external endpoint.")
+        directory = opts.model_dir or Path.home() / ".cache/models/asr" / BUNDLE
+        if opts.prepare and not opts.model_dir and not directory.exists():
+            download(directory, ids)
+        if not (directory / "config.json").is_file():
+            raise ValueError(f"Missing {directory}/config.json. Supply an SMT bundle or run --prepare.")
+        config = model_config(directory, ids)
+        if opts.check or opts.prepare:
+            print(f"Verified Qwen3-ASR files in {directory}, CPUs {','.join(ids)}")
+            return
+        with tempfile.TemporaryDirectory(prefix="qwen3-asr-") as tmp:
+            serve(command(server, config, Path(tmp), ids, opts.port), env, opts.port)
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError,
+            subprocess.SubprocessError, tarfile.TarError) as exc:
+        sys.exit(f"spacemit-asr-qwen3: {exc}")
+
+
+if __name__ == "__main__":
+    main()

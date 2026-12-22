@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Run a loopback Qwen3-ASR server with the SMT ONNX encoder and GGUF decoder."""
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import errno
 import hashlib
 import http.client
@@ -119,17 +119,57 @@ def command(server, config, runtime, ids, port):
             "--host", HOST, "--port", str(port), "--alias", "qwen3-asr"]
 
 
+def owns_listener(pid, port):
+    """Check the actual TCP listener, including servers started outside our lock."""
+    if sys.platform != "linux":
+        result = subprocess.run(["lsof", "-nP", "-a", "-p", str(pid), f"-iTCP@{HOST}:{port}", "-sTCP:LISTEN"],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+        return result.returncode == 0
+
+    # /proc/PID/net/tcp covers the whole network namespace. Match its LISTEN
+    # inodes to the child's open descriptors, not just the address and port.
+    proc = Path("/proc") / str(pid)
+    address = f"{int.from_bytes(socket.inet_aton(HOST), sys.byteorder):08X}:{port:04X}"
+    listeners = set()
+    with (proc / "net/tcp").open() as table:
+        for line in table:
+            fields = line.split()
+            if fields[1] == address and fields[3] == "0A":
+                listeners.add(f"socket:[{fields[9]}]")
+    if not listeners:
+        return False
+    for fd in (proc / "fd").iterdir():
+        try:
+            listeners.discard(os.readlink(fd))
+        except FileNotFoundError:
+            continue  # A transient file may close while enumerating descriptors.
+        if not listeners:
+            return True
+    return False
+
+
 def wait_ready(child, port, timeout=75):
+    def check_owner():
+        try:
+            owned = owns_listener(child.pid, port)
+        except OSError as exc:
+            raise RuntimeError(f"Cannot verify the listener on {HOST}:{port}: {exc}") from exc
+        if not owned:
+            raise RuntimeError(f"llama-server does not own {HOST}:{port}")
+
     deadline = time.monotonic() + timeout
     while child.poll() is None:
         if time.monotonic() >= deadline:
             raise TimeoutError("Qwen3-ASR did not become ready")
         conn = http.client.HTTPConnection(HOST, port, timeout=1)
         try:
+            conn.connect()
+            check_owner()
             conn.request("GET", "/health")
             response = conn.getresponse()
             payload = json.loads(response.read(4096)) if response.status == 200 else None
             if isinstance(payload, dict) and payload.get("status") == "ok":
+                check_owner()
                 if child.poll() is None:
                     return
         except (OSError, http.client.HTTPException, ValueError):
@@ -173,28 +213,44 @@ def serve(args, env, port):
 
 
 def run_child(args, env, port):
-    def stop(signum, frame):
-        raise SystemExit(0)
+    child = None
+    stopping = False
 
-    child = subprocess.Popen(args, env=env)
-    try:
-        signal.signal(signal.SIGTERM, stop)
-        signal.signal(signal.SIGINT, stop)
-        wait_ready(child, port)
-        address = os.environ.get("NOTIFY_SOCKET")
-        if address:
-            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
-                notify.sendto(b"READY=1", "\0" + address[1:] if address.startswith("@") else address)
-        print(f"Qwen3-ASR ready at http://{HOST}:{port}/v1/chat/completions", flush=True)
-        raise RuntimeError(f"llama-server exited unexpectedly ({child.wait()})")
-    finally:
-        if child.poll() is None:
-            child.terminate()
-            try:
-                child.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                child.kill()
-                child.wait()
+    def stop(signum, frame):
+        nonlocal stopping
+        if stopping:
+            return
+        stopping = True
+        # Never interrupt Popen before we have the handle needed for cleanup.
+        if child is not None:
+            raise SystemExit(0)
+
+    with ExitStack() as handlers:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            previous = signal.signal(sig, stop)
+            handlers.callback(signal.signal, sig, previous)
+        try:
+            if stopping:
+                return
+            child = subprocess.Popen(args, env=env)
+            if stopping:
+                return
+            wait_ready(child, port)
+            address = os.environ.get("NOTIFY_SOCKET")
+            if address:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
+                    notify.sendto(b"READY=1", "\0" + address[1:] if address.startswith("@") else address)
+            print(f"Qwen3-ASR ready at http://{HOST}:{port}/v1/chat/completions", flush=True)
+            raise RuntimeError(f"llama-server exited unexpectedly ({child.wait()})")
+        finally:
+            stopping = True
+            if child is not None and child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
 
 
 def main():

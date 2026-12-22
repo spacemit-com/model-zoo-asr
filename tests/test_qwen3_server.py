@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """SMT launch contract. No native module, hardware, service or network download required."""
+from contextlib import contextmanager
 import hashlib
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import subprocess
 import sys
@@ -119,7 +121,8 @@ class LauncherTests(unittest.TestCase):
                 server.serve([], {}, existing.getsockname()[1])
             launch.assert_not_called()
 
-    def test_concurrent_launchers_cannot_share_readiness(self):
+    @contextmanager
+    def loading_launcher(self):
         # Hold the first child between the port probe and listen(), without timing sleeps.
         child = """
 import http.server, socket, sys
@@ -152,19 +155,54 @@ server['serve'](cmd, server['server_env'](['12', '13']), int(sys.argv[3]))
                                   stderr=subprocess.DEVNULL) as first:
                 try:
                     self.assertEqual(notify.recv(64), b"loading")
-                    with mock.patch.object(server.subprocess, "Popen", side_effect=AssertionError("duplicate child")):
-                        with self.assertRaises(OSError):
-                            server.serve([], {}, port)
-                    first.stdin.write(b"1")
-                    first.stdin.flush()
-                    self.assertEqual(notify.recv(64), b"READY=1")
-                    with self.assertRaises(OSError), server.claim_endpoint(port):
-                        self.fail("claim released before child exit")
+                    yield first, notify, port
                 finally:
                     first.terminate()
                     first.wait(timeout=8)
-            with server.claim_endpoint(port):
-                self.assertEqual(first.returncode, 0)
+
+    def test_concurrent_launchers_cannot_share_readiness(self):
+        with self.loading_launcher() as (first, notify, port):
+            with mock.patch.object(server.subprocess, "Popen", side_effect=AssertionError("duplicate child")):
+                with self.assertRaises(OSError):
+                    server.serve([], {}, port)
+            first.stdin.write(b"1")
+            first.stdin.flush()
+            self.assertEqual(notify.recv(64), b"READY=1")
+            with self.assertRaises(OSError), server.claim_endpoint(port):
+                self.fail("claim released before child exit")
+        with server.claim_endpoint(port):
+            self.assertEqual(first.returncode, 0)
+
+    def test_external_listener_cannot_report_ready_for_a_loading_child(self):
+        with self.loading_launcher() as (first, notify, port), socket.socket() as other:
+            other.bind((server.HOST, port))
+            other.listen()
+            other.settimeout(5)
+            with other.accept()[0] as conn:
+                conn.settimeout(5)
+                if conn.recv(4096):
+                    conn.sendall(b'HTTP/1.0 200 OK\r\n\r\n{"status":"ok"}')
+            self.assertNotEqual(first.wait(timeout=5), 0)
+            notify.setblocking(False)
+            with self.assertRaises(BlockingIOError):
+                notify.recv(64)
+
+    def test_stop_during_spawn_reaps_child_before_returning(self):
+        def unprotected(*args):
+            self.fail("stop handler was not registered before Popen")
+
+        previous = signal.signal(signal.SIGTERM, unprotected)
+        self.addCleanup(signal.signal, signal.SIGTERM, previous)
+        with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE) as child:
+            def spawn(*args, **kwargs):
+                signal.raise_signal(signal.SIGTERM)
+                return child
+
+            with mock.patch.object(server.subprocess, "Popen", side_effect=spawn), \
+                    mock.patch.object(server, "wait_ready", side_effect=AssertionError("startup continued")):
+                server.run_child([], {}, 8063)
+            self.assertIsNotNone(child.poll())
+            self.assertIs(signal.getsignal(signal.SIGTERM), unprotected)
 
     @unittest.skipIf(sys.version_info < (3, 11), "Requires the standard TOML reader")
     def test_wheel_launcher_declaration(self):

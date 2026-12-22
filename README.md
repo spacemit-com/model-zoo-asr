@@ -77,6 +77,8 @@ spacemit-asr-qwen3 --a100-cores 4,5
 
 最后一条在前台监听 `http://127.0.0.1:8063/v1/chat/completions`，模型别名 `qwen3-asr`。只在可信本机使用。可用 `--port` 换端口，或用 `--model-dir` 指定已解压的 SMT 目录。只有 `--prepare` 会在默认缓存不存在时下载。离线时可提前解压到 `~/.cache/models/asr/qwen3-asr-0.6B-dynq-q40/`。
 
+启动器确认端口由自己的子进程监听且健康检查通过后才报告就绪。Linux 上需允许读取子进程的 `/proc/<pid>/net/tcp` 和 `/proc/<pid>/fd`，其他 Unix 系统需安装 `lsof`。
+
 也可用 `--config asr.json` 代替 `--a100-cores 4,5`，文件内容为 `{"model":"qwen3-asr","a100_cores":[4,5],"threads":2}`。编号 0 到 7 对应 Linux CPU 8 到 15。`threads` 可省略，填写时须与选核数量一致。启动器给编码器和解码器设置相同的首选核心，在临时目录生成配置，保留原模型文件。客户端不传绑核参数。
 
 **手动部署 SMT 服务**

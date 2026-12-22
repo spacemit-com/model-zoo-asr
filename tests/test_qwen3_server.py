@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""SMT launch contract. No native module, hardware, service or network download required."""
+"""Qwen3-ASR launch contract. No native module, hardware, service or network download required."""
 from contextlib import contextmanager
 import hashlib
 import importlib.util
@@ -260,6 +260,72 @@ server['serve'](cmd, server['server_env'](['12', '13']), int(sys.argv[3]))
             server.wait_ready(mock.Mock(**{"poll.return_value": 1, "returncode": 1}), 8063)
         with self.assertRaises(TimeoutError):
             server.wait_ready(mock.Mock(**{"poll.return_value": None}), 8063, timeout=0)
+
+    def test_runtime_probe_is_weight_free_and_backend_specific(self):
+        with mock.patch.object(server, "urlopen") as fetch, mock.patch.object(server, "serve") as serve, \
+                mock.patch.object(server.shutil, "which", return_value="/bin/llama-server"), \
+                mock.patch.object(subprocess, "run") as check, \
+                mock.patch.object(sys, "argv", ["asr", "--a100-cores", "4,5", "--check-runtime"]):
+            check.return_value.stdout = "--mmproj --mmproj-device --reasoning"
+            with self.assertRaisesRegex(SystemExit, "SMT"):
+                server.main()
+            sys.argv.extend(["--backend", "gguf"])
+            server.main()
+            check.return_value.stdout = "--mmproj-url --mmproj-device --reasoning"
+            with self.assertRaisesRegex(SystemExit, "GGUF"):
+                server.main()
+            fetch.assert_not_called()
+            serve.assert_not_called()
+            self.assertFalse((self.root / ".cache").exists())
+
+    def test_original_server_rejects_gguf_before_download_but_accepts_smt(self):
+        flags = "--mmproj --mmproj-device --reasoning --media-backend --smt-config-dir --version"
+        binary = "/opt/llama/bin/llama-server"
+        args = ["asr", "--a100-cores", "4,5", "--backend", "gguf", "--prepare"]
+        with mock.patch.object(server.shutil, "which", return_value=binary), \
+                mock.patch.object(server, "download") as download, mock.patch.object(server, "serve") as serve, \
+                mock.patch.object(sys, "argv", args), mock.patch.object(subprocess, "run") as run:
+            info = {"--help": flags, "--version": "version: 0.9.0-dev (build 12274, commit 98fa194d2)"}
+            run.side_effect = lambda cmd, **kwargs: mock.Mock(stdout=info[cmd[1]])
+            with self.assertRaisesRegex(SystemExit, "--backend smt"):
+                server.main()
+            self.assertEqual(run.call_args.args[0], [binary, "--version"])
+            self.assertEqual(server.check_runtime({}, "smt"), binary)
+            info["--version"] = "version: 0.9.0-dev (build 12722, commit 8182ab69f)"
+            self.assertEqual(server.check_runtime({}, "gguf"), binary)
+            download.assert_not_called()
+            serve.assert_not_called()
+
+    def test_gguf_profile_uses_paired_files_without_smt_overlay(self):
+        profile = self.root / "profile.json"
+        profile.write_text(json.dumps(dict(self.profile, backend="gguf")))
+        for name, size in ((server.GGUF_TEXT, 469072608), (server.GGUF_AUDIO, 214392544)):
+            with (self.model / name).open("wb") as f:
+                f.write(b"GGUF")
+                f.truncate(size)
+        args = ["asr", "--config", str(profile), "--model-dir", str(self.model)]
+        with mock.patch.object(server.shutil, "which", return_value="/bin/llama-server"), \
+                mock.patch.object(subprocess, "run") as check, mock.patch.object(server, "serve") as serve, \
+                mock.patch.object(sys, "argv", args):
+            check.return_value.stdout = "--mmproj --mmproj-device --reasoning"
+            server.main()
+            cmd, env, port = serve.call_args.args
+            self.assertEqual(port, 8063)
+            self.assertEqual(env["SPACEMIT_PERFER_CORE_ID"], "12,13")
+            self.assertNotIn("--media-backend", cmd)
+            for flag, value in {"-m": str(self.model.resolve() / server.GGUF_TEXT),
+                                "--mmproj": str(self.model.resolve() / server.GGUF_AUDIO),
+                                "--mmproj-device": "SPACEMIT0", "--reasoning": "off", "-t": "2", "-tb": "2"}.items():
+                self.assertEqual(cmd[cmd.index(flag) + 1], value)
+            (self.model / server.GGUF_AUDIO).write_bytes(b"GGUF")
+            with self.assertRaisesRegex(SystemExit, "invalid GGUF weight"):
+                server.main()
+            args.extend(["--backend", "smt"])
+            with self.assertRaisesRegex(SystemExit, "JSON profile"):
+                server.main()
+            serve.assert_called_once()
+        with self.assertRaisesRegex(ValueError, "backend"):
+            server.core_ids(dict(self.profile, backend="other"))
 
     def test_check_does_not_fetch_or_start(self):
         args = ["asr", "--a100-cores", "4,5", "--model-dir", str(self.model), "--check"]

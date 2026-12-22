@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Run a loopback Qwen3-ASR server with the SMT ONNX encoder and GGUF decoder."""
 import argparse
+from contextlib import contextmanager
+import errno
 import hashlib
 import http.client
 import json
@@ -138,14 +140,42 @@ def wait_ready(child, port, timeout=75):
     raise RuntimeError(f"llama-server exited during startup ({child.returncode})")
 
 
+@contextmanager
+def claim_endpoint(port):
+    """Serialize launchers from the first port probe through child shutdown."""
+    if sys.platform == "linux":
+        # Abstract sockets share the TCP network namespace, even across systemd PrivateTmp.
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as guard:
+            try:
+                guard.bind(f"\0spacemit-asr-qwen3:{HOST}:{port}")
+            except OSError as exc:
+                if exc.errno != errno.EADDRINUSE:
+                    raise
+                raise OSError(errno.EADDRINUSE, f"Qwen3-ASR already starting or running on {HOST}:{port}") from exc
+            yield
+    else:
+        # Other Unix hosts have no abstract sockets. Keep one per-user lock file.
+        import fcntl
+        cache = Path.home() / ".cache" / "spacemit_asr"
+        cache.mkdir(parents=True, exist_ok=True)
+        with (cache / "launcher.lock").open("a") as guard:
+            fcntl.lockf(guard, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, port)
+            yield
+
+
 def serve(args, env, port):
+    with claim_endpoint(port):
+        # Also reject listeners that were started outside this launcher.
+        with socket.socket() as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            probe.bind((HOST, port))
+        run_child(args, env, port)
+
+
+def run_child(args, env, port):
     def stop(signum, frame):
         raise SystemExit(0)
 
-    # Do not accept another application's successful health probe as our own.
-    with socket.socket() as probe:
-        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        probe.bind((HOST, port))
     child = subprocess.Popen(args, env=env)
     try:
         signal.signal(signal.SIGTERM, stop)

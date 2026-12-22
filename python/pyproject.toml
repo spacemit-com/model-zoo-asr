@@ -1,6 +1,6 @@
 [build-system]
 requires = [
-    "setuptools>=45",
+    "setuptools>=61.0.0",
     "wheel",
     "cmake>=3.18",
 ]

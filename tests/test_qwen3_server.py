@@ -26,6 +26,9 @@ class LauncherTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        home = mock.patch.dict(os.environ, HOME=str(self.root))
+        home.start()
+        self.addCleanup(home.stop)
         self.model = self.root / "bundle"
         self.model.mkdir()
         self.config = {
@@ -115,6 +118,60 @@ class LauncherTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 server.serve([], {}, existing.getsockname()[1])
             launch.assert_not_called()
+
+    def test_concurrent_launchers_cannot_share_readiness(self):
+        # Hold the first child between the port probe and listen(), without timing sleeps.
+        child = """
+import http.server, socket, sys
+class Health(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'{"status":"ok"}')
+with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+    s.sendto(b'loading', sys.argv[1])
+if sys.stdin.read(1):
+    http.server.HTTPServer(('127.0.0.1', int(sys.argv[2])), Health).serve_forever()
+"""
+        launcher = """
+import os, runpy, sys
+server = runpy.run_path(sys.argv[1])
+cmd = [sys.executable, '-B', '-c', sys.argv[2], os.environ['NOTIFY_SOCKET'], sys.argv[3]]
+server['serve'](cmd, server['server_env'](['12', '13']), int(sys.argv[3]))
+"""
+        with socket.socket() as probe:
+            probe.bind((server.HOST, 0))
+            port = probe.getsockname()[1]
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
+            address = str(self.root / "notify")
+            notify.bind(address)
+            notify.settimeout(5)
+            env = dict(os.environ, NOTIFY_SOCKET=address, TMPDIR=str(self.root))
+            args = [sys.executable, "-B", "-c", launcher, str(SCRIPT), child, str(port)]
+            with subprocess.Popen(args, env=env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL) as first:
+                try:
+                    self.assertEqual(notify.recv(64), b"loading")
+                    with mock.patch.object(server.subprocess, "Popen", side_effect=AssertionError("duplicate child")):
+                        with self.assertRaises(OSError):
+                            server.serve([], {}, port)
+                    first.stdin.write(b"1")
+                    first.stdin.flush()
+                    self.assertEqual(notify.recv(64), b"READY=1")
+                    with self.assertRaises(OSError), server.claim_endpoint(port):
+                        self.fail("claim released before child exit")
+                finally:
+                    first.terminate()
+                    first.wait(timeout=8)
+            with server.claim_endpoint(port):
+                self.assertEqual(first.returncode, 0)
+
+    @unittest.skipIf(sys.version_info < (3, 11), "Requires the standard TOML reader")
+    def test_wheel_launcher_declaration(self):
+        import tomllib
+        project = tomllib.loads((SCRIPT.parents[1] / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn("setuptools>=61.0.0", project["build-system"]["requires"])
+        self.assertEqual(project["project"]["scripts"]["spacemit-asr-qwen3"], "spacemit_asr.qwen3_server:main")
 
     def test_early_exit_and_timeout_are_not_ready(self):
         with self.assertRaisesRegex(RuntimeError, "exited"):

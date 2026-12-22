@@ -4,6 +4,7 @@
 import argparse
 from contextlib import contextmanager, ExitStack
 import errno
+import fcntl
 import hashlib
 import http.client
 import json
@@ -58,8 +59,10 @@ def server_env(ids):
 def model_config(directory, ids):
     """Build a private overlay, never rewrite a shared model cache."""
     config = json.loads((directory / "config.json").read_text(encoding="utf-8"))
-    if not isinstance(config, dict) or "Qwen3ASRForConditionalGeneration" not in config.get("architectures", []):
-        raise ValueError("Expected a Qwen3-ASR SMT config.json")
+    architectures = config.get("architectures") if isinstance(config, dict) else None
+    if (not isinstance(architectures, list) or not all(isinstance(name, str) for name in architectures)
+            or "Qwen3ASRForConditionalGeneration" not in architectures):
+        raise ValueError("Expected architectures to be a list containing Qwen3ASRForConditionalGeneration")
     audio = config["audio_model"]
     text = config["text_model"]
     if not isinstance(audio, dict) or not isinstance(text, dict) or not isinstance(audio.get("ep_config", {}), dict):
@@ -79,8 +82,17 @@ def model_config(directory, ids):
 
 
 def download(directory, ids):
-    """Stage the pinned default bundle next to the cache and publish only after validation."""
+    """Only one caller should fetch a missing bundle, regardless of its server port."""
     directory.parent.mkdir(parents=True, exist_ok=True)
+    # Keep the lock file beside the cache so waiters always lock the same inode.
+    with directory.with_name(f".{directory.name}.lock").open("a") as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        if not directory.exists():
+            _download_and_publish(directory, ids)
+
+
+def _download_and_publish(directory, ids):
+    """Stage the pinned default bundle next to the cache and publish only after validation."""
     with tempfile.TemporaryDirectory(dir=directory.parent) as tmp:
         archive = Path(tmp) / "model.tar.gz"
         digest = hashlib.sha256()
@@ -195,7 +207,6 @@ def claim_endpoint(port):
             yield
     else:
         # Other Unix hosts have no abstract sockets. Keep one per-user lock file.
-        import fcntl
         cache = Path.home() / ".cache" / "spacemit_asr"
         cache.mkdir(parents=True, exist_ok=True)
         with (cache / "launcher.lock").open("a") as guard:

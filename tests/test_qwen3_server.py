@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import signal
@@ -21,6 +22,20 @@ SCRIPT = Path(__file__).resolve().parents[1] / "python/spacemit_asr/qwen3_server
 SPEC = importlib.util.spec_from_file_location("qwen3_server", SCRIPT)
 server = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(server)
+
+
+def prepare_after_cache_miss(directory, archive, start):
+    def fetch(*args, **kwargs):
+        # A second fetch fails even if the processes happen to run sequentially.
+        (directory.parent / "fetched").touch(exist_ok=False)
+        return io.BytesIO(archive)
+
+    server.ARCHIVE_BYTES = len(archive)
+    server.SHA256 = hashlib.sha256(archive).hexdigest()
+    server.urlopen = fetch
+    start.wait(timeout=5)
+    server.download(directory, ["12"])
+    server.model_config(directory, ["12"])
 
 
 class LauncherTests(unittest.TestCase):
@@ -86,11 +101,40 @@ class LauncherTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "frontend_model_path"):
             server.model_config(self.model, ["12"])
 
-    def test_prepare_publishes_only_a_verified_model_and_reuses_it_offline(self):
+    def test_model_requires_an_exact_architecture_in_a_list(self):
+        name = "Qwen3ASRForConditionalGeneration"
+        for value in (None, [], name, "Other" + name, {name: True}, ["Other" + name], [name, 1]):
+            with self.subTest(architectures=value), self.assertRaisesRegex(ValueError, "architectures"):
+                (self.model / "config.json").write_text(json.dumps(dict(self.config, architectures=value)))
+                server.model_config(self.model, ["12"])
+
+    def model_archive(self):
         data = io.BytesIO()
         with tarfile.open(fileobj=data, mode="w:gz") as bundle:
             bundle.add(self.model, arcname=server.BUNDLE)
-        archive = data.getvalue()
+        return data.getvalue()
+
+    def test_two_cache_misses_share_one_download(self):
+        target = self.root / ".cache/models/asr" / server.BUNDLE
+        ctx = multiprocessing.get_context("spawn")
+        args = (target, self.model_archive(), ctx.Barrier(2))
+        workers = [ctx.Process(target=prepare_after_cache_miss, args=args) for _ in range(2)]
+        try:
+            for worker in workers:
+                worker.start()
+            for worker in workers:
+                worker.join(timeout=8)
+                self.assertEqual(worker.exitcode, 0)
+        finally:
+            for worker in workers:
+                if worker.is_alive():
+                    worker.terminate()
+                    worker.join()
+        self.assertTrue((target.parent / "fetched").exists())
+        self.assertEqual((target / "text.gguf").read_bytes(), b"dummy")
+
+    def test_prepare_publishes_only_a_verified_model_and_reuses_it_offline(self):
+        archive = self.model_archive()
         target = self.root / ".cache/models/asr" / server.BUNDLE
         with mock.patch.object(server, "ARCHIVE_BYTES", len(archive)), \
                 mock.patch.object(server, "SHA256", hashlib.sha256(archive).hexdigest()), \
